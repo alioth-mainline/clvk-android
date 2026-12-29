@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build libclvk.so (OpenCL 3.0 over Vulkan with in-process clspv compiler)
+# for Android arm64-v8a (POCO F3 / alioth_mainline, Mesa Turnip Adreno A650).
+#
+# Usage:
+#   ./build.sh
+#
+# Optional environment overrides:
+#   ANDROID_NDK   Path to an existing Android NDK (r26d or r27c+).
+#                 If unset, Android NDK r27c is downloaded into ./ndk/.
+#   ANDROID_API   Android API level (default: 31)
+#   JOBS          Parallel ninja jobs (default: nproc)
+#   WORK_DIR      Working directory for sources & build (default: $PWD/work)
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+WORK_DIR="${WORK_DIR:-$SCRIPT_DIR/work}"
+OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/out}"
+ANDROID_API="${ANDROID_API:-31}"
+JOBS="${JOBS:-$(nproc)}"
+NDK_VERSION="r27c"
+
+mkdir -p "$WORK_DIR" "$OUT_DIR"
+
+echo "==> Checking host build prerequisites..."
+for tool in git cmake ninja python3 curl unzip gcc g++; do
+    if ! command -v "$tool" >/dev/null 2>&1; then
+        echo "ERROR: Missing required host tool: $tool" >&2
+        echo "Install on Ubuntu/Debian: sudo apt-get install -y git cmake ninja-build python3 curl unzip build-essential" >&2
+        exit 1
+    fi
+done
+
+# 1. Android NDK
+if [ -z "${ANDROID_NDK:-}" ]; then
+    NDK_DIR="$WORK_DIR/android-ndk-${NDK_VERSION}"
+    if [ ! -d "$NDK_DIR" ]; then
+        NDK_ZIP="$WORK_DIR/android-ndk-${NDK_VERSION}-linux.zip"
+        echo "==> Downloading Android NDK ${NDK_VERSION}..."
+        curl -fSL -o "$NDK_ZIP" \
+            "https://dl.google.com/android/repository/android-ndk-${NDK_VERSION}-linux.zip"
+        echo "==> Extracting Android NDK ${NDK_VERSION}..."
+        unzip -q "$NDK_ZIP" -d "$WORK_DIR"
+        rm -f "$NDK_ZIP"
+    fi
+    ANDROID_NDK="$NDK_DIR"
+fi
+echo "==> Using Android NDK: $ANDROID_NDK"
+
+TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake"
+SYSROOT_LIB="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/${ANDROID_API}"
+VULKAN_LIB="${SYSROOT_LIB}/libvulkan.so"
+STRIP_BIN="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
+READELF_BIN="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+
+if [ ! -f "$TOOLCHAIN_FILE" ] || [ ! -f "$VULKAN_LIB" ]; then
+    echo "ERROR: Invalid ANDROID_NDK ($ANDROID_NDK) or ANDROID_API ($ANDROID_API)." >&2
+    exit 1
+fi
+
+# 2. Clone clvk + submodules + LLVM/clspv dependencies
+CLVK_DIR="$WORK_DIR/clvk"
+if [ ! -d "$CLVK_DIR/.git" ]; then
+    echo "==> Cloning kpet/clvk..."
+    git clone --depth 1 https://github.com/kpet/clvk.git "$CLVK_DIR"
+fi
+
+echo "==> Updating clvk submodules..."
+git -C "$CLVK_DIR" submodule update --init --recursive --depth 1
+
+echo "==> Fetching clspv/LLVM dependencies (shallow)..."
+(
+    cd "$CLVK_DIR"
+    python3 ./external/clspv/utils/fetch_sources.py --deps llvm --shallow
+)
+
+# Patch clvk's CMakeLists.txt so the shared library has SONAME=libclvk.so
+# (avoids colliding with /vendor/lib64/libOpenCL.so wrapper on Android).
+if ! grep -q "OUTPUT_NAME clvk" "$CLVK_DIR/CMakeLists.txt"; then
+    echo "==> Setting library OUTPUT_NAME to clvk (SONAME libclvk.so)..."
+    python3 - "$CLVK_DIR/CMakeLists.txt" <<'PY'
+import sys
+path = sys.argv[1]
+txt = open(path).read()
+needle = "add_library(OpenCL SHARED"
+if needle not in txt:
+    sys.exit("ERROR: Could not find 'add_library(OpenCL SHARED' in clvk CMakeLists.txt")
+patch = "\nset_target_properties(OpenCL PROPERTIES OUTPUT_NAME clvk)\n"
+txt = txt + patch
+open(path, "w").write(txt)
+PY
+fi
+
+# 3. Configure CMake (arm64-v8a, static C++ STL, in-process clspv compiler)
+BUILD_DIR="$WORK_DIR/build-arm64"
+mkdir -p "$BUILD_DIR"
+
+echo "==> Configuring clvk for Android arm64-v8a (API ${ANDROID_API})..."
+cmake -G Ninja \
+    -S "$CLVK_DIR" \
+    -B "$BUILD_DIR" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+    -DANDROID_ABI=arm64-v8a \
+    -DANDROID_PLATFORM="android-${ANDROID_API}" \
+    -DANDROID_STL=c++_static \
+    -DCLVK_VULKAN_IMPLEMENTATION=custom \
+    -DVulkan_INCLUDE_DIR="$CLVK_DIR/external/Vulkan-Headers/include" \
+    -DVulkan_LIBRARY="$VULKAN_LIB" \
+    -DCLVK_CLSPV_ONLINE_COMPILER=1 \
+    -DCLVK_BUILD_TESTS=OFF \
+    -DCLVK_ENABLE_ASSERTIONS=OFF \
+    -DLLVM_ENABLE_ASSERTIONS=OFF \
+    -DLLVM_INCLUDE_TESTS=OFF \
+    -DLLVM_INCLUDE_EXAMPLES=OFF \
+    -DLLVM_INCLUDE_BENCHMARKS=OFF \
+    -DCLANG_INCLUDE_TESTS=OFF \
+    -DSPIRV_SKIP_TESTS=ON \
+    -DSPIRV_SKIP_EXECUTABLES=ON \
+    -DCLSPV_BUILD_TESTS=OFF
+
+# 4. Build libclvk.so
+echo "==> Building libclvk.so with ${JOBS} jobs (this compiles LLVM + clspv + clvk)..."
+ninja -C "$BUILD_DIR" -j"$JOBS" OpenCL
+
+BUILT_SO="$BUILD_DIR/libclvk.so"
+if [ ! -f "$BUILT_SO" ]; then
+    echo "ERROR: Expected $BUILT_SO not found!" >&2
+    exit 1
+fi
+
+cp -f "$BUILT_SO" "$OUT_DIR/libclvk.so.unstripped"
+"$STRIP_BIN" --strip-unneeded -o "$OUT_DIR/libclvk.so" "$BUILT_SO"
+
+echo ""
+echo "==> Build succeeded!"
+ls -lh "$OUT_DIR/libclvk.so"
+echo "==> ELF dynamic dependencies (should only need libvulkan/liblog/libm/libdl/libc):"
+"$READELF_BIN" -d "$OUT_DIR/libclvk.so" | grep -E "SONAME|NEEDED"
+echo ""
+echo "Output binary: $OUT_DIR/libclvk.so"
+echo "Test on device:"
+echo "  adb root && adb remount"
+echo "  adb push $OUT_DIR/libclvk.so /vendor/lib64/libclvk.so"
+echo "  adb shell chcon u:object_r:same_process_hal_file:s0 /vendor/lib64/libclvk.so"
