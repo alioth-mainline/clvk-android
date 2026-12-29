@@ -75,19 +75,23 @@ echo "==> Fetching clspv/LLVM dependencies (shallow)..."
     python3 ./external/clspv/utils/fetch_sources.py --deps llvm --shallow
 )
 
-# Patch clvk's CMakeLists.txt so the shared library has SONAME=libclvk.so
-# (avoids colliding with /vendor/lib64/libOpenCL.so wrapper on Android).
-if ! grep -q "OUTPUT_NAME clvk" "$CLVK_DIR/CMakeLists.txt"; then
+# Patch clvk's src/CMakeLists.txt so the shared library is named libclvk.so
+# with SONAME=libclvk.so (no .so.1 SOVERSION, avoids colliding with
+# /vendor/lib64/libOpenCL.so wrapper on Android).
+if ! grep -q "OUTPUT_NAME clvk" "$CLVK_DIR/src/CMakeLists.txt"; then
     echo "==> Setting library OUTPUT_NAME to clvk (SONAME libclvk.so)..."
-    python3 - "$CLVK_DIR/CMakeLists.txt" <<'PY'
+    python3 - "$CLVK_DIR/src/CMakeLists.txt" <<'PY'
 import sys
 path = sys.argv[1]
 txt = open(path).read()
-needle = "add_library(OpenCL SHARED"
-if needle not in txt:
-    sys.exit("ERROR: Could not find 'add_library(OpenCL SHARED' in clvk CMakeLists.txt")
-patch = "\nset_target_properties(OpenCL PROPERTIES OUTPUT_NAME clvk)\n"
-txt = txt + patch
+old = """  set_target_properties(OpenCL PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION 1)"""
+new = """  set_target_properties(OpenCL PROPERTIES
+    OUTPUT_NAME clvk)"""
+if old not in txt:
+    sys.exit("ERROR: Could not find OpenCL set_target_properties block in src/CMakeLists.txt")
+txt = txt.replace(old, new, 1)
 open(path, "w").write(txt)
 PY
 fi
@@ -106,8 +110,8 @@ cmake -G Ninja \
     -DANDROID_PLATFORM="android-${ANDROID_API}" \
     -DANDROID_STL=c++_static \
     -DCLVK_VULKAN_IMPLEMENTATION=custom \
-    -DVulkan_INCLUDE_DIR="$CLVK_DIR/external/Vulkan-Headers/include" \
-    -DVulkan_LIBRARY="$VULKAN_LIB" \
+    -DVulkan_INCLUDE_DIRS="$CLVK_DIR/external/Vulkan-Headers/include" \
+    -DVulkan_LIBRARIES="$VULKAN_LIB" \
     -DCLVK_CLSPV_ONLINE_COMPILER=1 \
     -DCLVK_BUILD_TESTS=OFF \
     -DCLVK_ENABLE_ASSERTIONS=OFF \
