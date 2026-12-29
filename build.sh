@@ -24,13 +24,38 @@ NDK_VERSION="r27c"
 mkdir -p "$WORK_DIR" "$OUT_DIR"
 
 echo "==> Checking host build prerequisites..."
-for tool in git cmake ninja python3 curl unzip gcc g++; do
+for tool in git ninja python3 curl unzip tar gcc g++; do
     if ! command -v "$tool" >/dev/null 2>&1; then
         echo "ERROR: Missing required host tool: $tool" >&2
-        echo "Install on Ubuntu/Debian: sudo apt-get install -y git cmake ninja-build python3 curl unzip build-essential" >&2
+        echo "Install on Ubuntu/Debian: sudo apt-get install -y git ninja-build python3 curl unzip tar build-essential" >&2
         exit 1
     fi
 done
+
+# 0. Ensure CMake >= 3.31 (LLVM main requires CMake 3.31+)
+CMAKE_VERSION_MIN="3.31.0"
+CMAKE_DL_VERSION="3.31.6"
+CMAKE_BIN="$(command -v cmake || true)"
+NEED_CMAKE_DL=1
+if [ -n "$CMAKE_BIN" ]; then
+    CUR_CMAKE="$("$CMAKE_BIN" --version | head -n1 | awk '{print $3}')"
+    if [ "$(printf '%s\n%s\n' "$CMAKE_VERSION_MIN" "$CUR_CMAKE" | sort -V | head -n1)" = "$CMAKE_VERSION_MIN" ]; then
+        NEED_CMAKE_DL=0
+    fi
+fi
+if [ "$NEED_CMAKE_DL" = "1" ]; then
+    CMAKE_DIR="$WORK_DIR/cmake-${CMAKE_DL_VERSION}-linux-x86_64"
+    if [ ! -x "$CMAKE_DIR/bin/cmake" ]; then
+        CMAKE_TGZ="$WORK_DIR/cmake-${CMAKE_DL_VERSION}-linux-x86_64.tar.gz"
+        echo "==> Host CMake < ${CMAKE_VERSION_MIN}; downloading portable CMake ${CMAKE_DL_VERSION}..."
+        curl -fSL -o "$CMAKE_TGZ" \
+            "https://github.com/Kitware/CMake/releases/download/v${CMAKE_DL_VERSION}/cmake-${CMAKE_DL_VERSION}-linux-x86_64.tar.gz"
+        tar -xzf "$CMAKE_TGZ" -C "$WORK_DIR"
+        rm -f "$CMAKE_TGZ"
+    fi
+    CMAKE_BIN="$CMAKE_DIR/bin/cmake"
+fi
+echo "==> Using CMake: $CMAKE_BIN ($("$CMAKE_BIN" --version | head -n1))"
 
 # 1. Android NDK
 if [ -z "${ANDROID_NDK:-}" ]; then
@@ -101,7 +126,7 @@ BUILD_DIR="$WORK_DIR/build-arm64"
 mkdir -p "$BUILD_DIR"
 
 echo "==> Configuring clvk for Android arm64-v8a (API ${ANDROID_API})..."
-cmake -G Ninja \
+"$CMAKE_BIN" -G Ninja \
     -S "$CLVK_DIR" \
     -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
