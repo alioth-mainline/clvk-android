@@ -121,7 +121,37 @@ open(path, "w").write(txt)
 PY
 fi
 
-# 3. Configure CMake (arm64-v8a, static C++ STL, in-process clspv compiler)
+# 3. Build architecture-independent libclc bitcode (spirv32/spirv64-unknown-vulkan)
+#    natively on the x86_64 host using the exact same LLVM/Clang revision from clspv,
+#    because cross-compiling libclc tries to execute arm64 clang/opt on the host.
+HOST_LIBCLC_BUILD="$WORK_DIR/build-host-libclc"
+HOST_LIBCLC_DIR="$(find "$HOST_LIBCLC_BUILD/lib/clang" -maxdepth 2 -type d -name lib 2>/dev/null | head -n1 || true)"
+if [ -z "$HOST_LIBCLC_DIR" ] || [ ! -f "$HOST_LIBCLC_DIR/spirv32-unknown-vulkan/libclc.bc" ] || [ ! -f "$HOST_LIBCLC_DIR/spirv64-unknown-vulkan/libclc.bc" ]; then
+    echo "==> Building host libclc bitcode (spirv32/spirv64-unknown-vulkan)..."
+    mkdir -p "$HOST_LIBCLC_BUILD"
+    "$CMAKE_BIN" -G Ninja \
+        -S "$CLVK_DIR/external/clspv/third_party/llvm/llvm" \
+        -B "$HOST_LIBCLC_BUILD" \
+        -C "$CLVK_DIR/external/clspv/third_party/llvm/libclc/cmake/caches/spirv-vulkan.cmake" \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DLLVM_ENABLE_PROJECTS=clang \
+        -DCLANG_ENABLE_CIR=OFF \
+        -DLLVM_TARGETS_TO_BUILD=Native \
+        -DLLVM_ENABLE_ASSERTIONS=OFF \
+        -DLLVM_INCLUDE_TESTS=OFF \
+        -DLLVM_INCLUDE_EXAMPLES=OFF \
+        -DLLVM_INCLUDE_BENCHMARKS=OFF \
+        -DCLANG_INCLUDE_TESTS=OFF
+    ninja -C "$HOST_LIBCLC_BUILD" -j"$JOBS" libclc
+    HOST_LIBCLC_DIR="$(find "$HOST_LIBCLC_BUILD/lib/clang" -maxdepth 2 -type d -name lib | head -n1)"
+fi
+if [ ! -f "$HOST_LIBCLC_DIR/spirv32-unknown-vulkan/libclc.bc" ] || [ ! -f "$HOST_LIBCLC_DIR/spirv64-unknown-vulkan/libclc.bc" ]; then
+    echo "ERROR: Host libclc.bc not found under $HOST_LIBCLC_BUILD/lib/clang/*/lib" >&2
+    exit 1
+fi
+echo "==> Using host-built libclc bitcode: $HOST_LIBCLC_DIR"
+
+# 4. Configure CMake (arm64-v8a, static C++ STL, in-process clspv compiler)
 BUILD_DIR="$WORK_DIR/build-arm64"
 mkdir -p "$BUILD_DIR"
 
@@ -139,6 +169,7 @@ echo "==> Configuring clvk for Android arm64-v8a (API ${ANDROID_API})..."
     -DVulkan_INCLUDE_DIRS="$CLVK_DIR/external/Vulkan-Headers/include" \
     -DVulkan_LIBRARIES="$VULKAN_LIB" \
     -DCLVK_CLSPV_ONLINE_COMPILER=1 \
+    -DCLSPV_EXTERNAL_LIBCLC_DIR="$HOST_LIBCLC_DIR" \
     -DCLVK_BUILD_TESTS=OFF \
     -DCLVK_ENABLE_ASSERTIONS=OFF \
     -DLLVM_ENABLE_ASSERTIONS=OFF \
@@ -150,7 +181,7 @@ echo "==> Configuring clvk for Android arm64-v8a (API ${ANDROID_API})..."
     -DSPIRV_SKIP_EXECUTABLES=ON \
     -DCLSPV_BUILD_TESTS=OFF
 
-# 4. Build libclvk.so
+# 5. Build libclvk.so
 echo "==> Building libclvk.so with ${JOBS} jobs (this compiles LLVM + clspv + clvk)..."
 ninja -C "$BUILD_DIR" -j"$JOBS" OpenCL
 
