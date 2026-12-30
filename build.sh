@@ -130,6 +130,7 @@ echo "==> Configuring clvk for Android arm64-v8a (API ${ANDROID_API})..."
     -S "$CLVK_DIR" \
     -B "$BUILD_DIR" \
     -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_CXX_EXTENSIONS=OFF \
     -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
     -DANDROID_ABI=arm64-v8a \
     -DANDROID_PLATFORM="android-${ANDROID_API}" \
