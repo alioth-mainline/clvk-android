@@ -94,6 +94,14 @@ fi
 echo "==> Updating clvk submodules..."
 git -C "$CLVK_DIR" submodule update --init --recursive --depth 1
 
+# Fetch up-to-date Khronos Vulkan-Headers (NDK r27c sysroot headers are older
+# than what clvk requires, e.g. VK_KHR_shader_fma).
+VULKAN_HEADERS_DIR="$WORK_DIR/Vulkan-Headers"
+if [ ! -d "$VULKAN_HEADERS_DIR/include/vulkan" ]; then
+    echo "==> Cloning KhronosGroup/Vulkan-Headers..."
+    git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git "$VULKAN_HEADERS_DIR"
+fi
+
 echo "==> Fetching clspv/LLVM dependencies (shallow)..."
 (
     cd "$CLVK_DIR"
@@ -166,7 +174,7 @@ echo "==> Configuring clvk for Android arm64-v8a (API ${ANDROID_API})..."
     -DANDROID_PLATFORM="android-${ANDROID_API}" \
     -DANDROID_STL=c++_static \
     -DCLVK_VULKAN_IMPLEMENTATION=custom \
-    -DVulkan_INCLUDE_DIRS="$CLVK_DIR/external/Vulkan-Headers/include" \
+    -DVulkan_INCLUDE_DIRS="$VULKAN_HEADERS_DIR/include" \
     -DVulkan_LIBRARIES="$VULKAN_LIB" \
     -DCLVK_CLSPV_ONLINE_COMPILER=1 \
     -DCLSPV_EXTERNAL_LIBCLC_DIR="$HOST_LIBCLC_DIR" \
